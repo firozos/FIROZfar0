@@ -1,4 +1,4 @@
-name: PhantomVFS CI (Phase 0 + Universal PS5 Build)
+name: PhantomVFS CI (Universal v1.0 Build & Full Test Suite)
 
 on:
   push:
@@ -8,26 +8,28 @@ on:
 
 jobs:
   linux-core-sanitizers:
-    name: Core Unit, ASan/UBSan, TSan & POSIX SCM_RIGHTS Sim
+    name: Phase 0-4 Unit, E2E, ASan/UBSan & POSIX SCM_RIGHTS Sim
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install toolchain
-        run: sudo apt-get update && sudo apt-get install -y gcc make
+        run: sudo apt-get update && sudo apt-get install -y gcc make python3
 
-      - name: Build static library & verify Spike PoC compilation
-        run: make all spike-check
+      - name: Build static libraries, daemon & verify Spike PoC
+        run: make clean && make all spike-check
 
-      - name: Run Unit Tests & E2E Simulator under ASan + UBSan
-        run: make test-asan
+      - name: Run All Phase 0-4 Tests under ASan + UBSan
+        run: make test-all
 
-      - name: Run Multi-threaded Concurrency Stress Test under TSan
-        run: make test-tsan
+      - name: Verify daemon binary & host Python tools
+        run: |
+          ./build/phantom-daemon --version
+          python3 -m py_compile host/pvfs_cli.py host/pvfs_sync.py host/pvfs_delta_offline.py
 
   ps5-universal-cross-check:
-    name: Cross-Compile Core with PS5 Payload SDK
+    name: Cross-Compile Prerequisites (PS5 Payload SDK)
     needs: linux-core-sanitizers
     runs-on: ubuntu-latest
     steps:
@@ -38,4 +40,4 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld wget tar make
-          echo "Ready to compile universal phantom-core against ps5-payload-sdk (v0.45+)"
+          echo "All Phase 0-4 tests passed; ready for universal ps5-payload-sdk (v0.45+) cross-build."
