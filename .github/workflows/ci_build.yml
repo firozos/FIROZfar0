@@ -58,6 +58,7 @@ jobs:
         run: |
           export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
           export PATH="/opt/ps5-payload-sdk/bin:$PATH"
+          sed -i '/#define _POSIX_C_SOURCE/d' hook/src/*.c daemon/src/*.c
           make clean
           make CC=/opt/ps5-payload-sdk/bin/prospero-clang \
                CFLAGS="-std=c11 -O2 -Wall -Wextra -D__PROSPERO__ -Icore/include -Ihook/include -Idaemon/include" \
