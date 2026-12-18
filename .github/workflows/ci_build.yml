@@ -1,10 +1,11 @@
-name: PhantomVFS CI (Universal v1.0 Build & Full Test Suite)
+name: PhantomVFS CI (Universal v1.0 Build & Artifacts)
 
 on:
   push:
     branches: [ main, develop ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
 
 jobs:
   linux-core-sanitizers:
@@ -28,16 +29,50 @@ jobs:
           ./build/phantom-daemon --version
           python3 -m py_compile host/pvfs_cli.py host/pvfs_sync.py host/pvfs_delta_offline.py
 
-  ps5-universal-cross-check:
-    name: Cross-Compile Prerequisites (PS5 Payload SDK)
+      - name: Upload Linux & Host Tools Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhantomVFS-Host-Tools-v1.0
+          path: |
+            host/
+            build/phantom-daemon
+            README.md
+
+  ps5-universal-cross-build:
+    name: Cross-Compile Universal PS5 ELF (ps5-payload-sdk)
     needs: linux-core-sanitizers
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install PS5 Payload SDK prerequisites
+      - name: Install LLVM/Clang & PS5 Payload SDK
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld wget tar make
-          echo "All Phase 0-4 tests passed; ready for universal ps5-payload-sdk (v0.45+) cross-build."
+          sudo apt-get install -y --no-install-recommends clang lld llvm make unzip curl
+          curl -fsSL -o sdk.zip "https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip"
+          sudo unzip -q -o -d /opt sdk.zip
+          sudo chmod -R +x /opt/ps5-payload-sdk/bin
+
+      - name: Cross-Compile PhantomVFS for PS5 (Universal ELF)
+        run: |
+          export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
+          export PATH="/opt/ps5-payload-sdk/bin:$PATH"
+          make clean
+          make CC=/opt/ps5-payload-sdk/bin/prospero-clang \
+               CFLAGS="-std=c11 -O2 -Wall -Wextra -D__PROSPERO__ -Icore/include -Ihook/include -Idaemon/include" \
+               all
+          mv build/phantom-daemon build/phantom-daemon.elf
+          file build/phantom-daemon.elf
+
+      - name: Upload PS5 Universal ELF Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhantomVFS-PS5-Universal-v1.0
+          path: |
+            build/phantom-daemon.elf
+            build/libphantom_core.a
+            build/libphantom_hook.a
+            host/
+            README.md
+          if-no-files-found: error
