@@ -113,7 +113,7 @@ static void prepare_game_folder(const char *firoz_root, const char *title_id, co
             int n = snprintf(txt, sizeof(txt),
                              "Title ID: %s\nGame: %s\nDrop modded files into app0/ or patch0/\n",
                              title_id, (gname[0] != '\0') ? gname : "Installed Title");
-            if (n > 0) (void)write(fd, txt, (size_t)n);
+            if (n > 0) { ssize_t wr = write(fd, txt, (size_t)n); (void)wr; }
             close(fd);
         }
     }
