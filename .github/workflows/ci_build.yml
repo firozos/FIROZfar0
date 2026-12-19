@@ -1,41 +1,70 @@
-name: PhantomVFS CI (Phase 0 + Universal PS5 Build)
+name: PhantomVFS CI (v2.0 Commercial Release)
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+
+env:
+  PS5_SDK_VERSION: v0.30.1
 
 jobs:
-  linux-core-sanitizers:
-    name: Core Unit, ASan/UBSan, TSan & POSIX SCM_RIGHTS Sim
+  linux-sanitizers-and-python:
+    name: Linux Sanitizers (ASan/UBSan/TSan) & Python Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install toolchain
-        run: sudo apt-get update && sudo apt-get install -y gcc make
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential python3
 
-      - name: Build static library & verify Spike PoC compilation
-        run: make all spike-check
+      - name: Build & run full test suite (ASan + UBSan + TSan + unittest)
+        run: make clean && make all spike-check test-all
 
-      - name: Run Unit Tests & E2E Simulator under ASan + UBSan
-        run: make test-asan
-
-      - name: Run Multi-threaded Concurrency Stress Test under TSan
-        run: make test-tsan
-
-  ps5-universal-cross-check:
-    name: Cross-Compile Core with PS5 Payload SDK
-    needs: linux-core-sanitizers
+  ps5-cross-compile:
+    name: PS5 Cross-Compile (phantom-daemon.elf + phantom-hook.fself)
+    needs: linux-sanitizers-and-python
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install PS5 Payload SDK prerequisites
+      - name: Install PS5 Payload SDK (${{ env.PS5_SDK_VERSION }})
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y clang lld wget tar make
-          echo "Ready to compile universal phantom-core against ps5-payload-sdk (v0.45+)"
+          sudo apt-get install -y curl unzip python3 binutils
+          URL="https://github.com/ps5-payload-dev/sdk/releases/download/${PS5_SDK_VERSION}/ps5-payload-sdk.zip"
+          curl -fSL "$URL" -o /tmp/ps5-payload-sdk.zip
+          sudo mkdir -p /opt
+          sudo unzip -q /tmp/ps5-payload-sdk.zip -d /opt
+          rm -f /tmp/ps5-payload-sdk.zip
+          echo "PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk" >> "$GITHUB_ENV"
+
+      - name: Cross-compile PS5 binaries
+        run: |
+          set -euo pipefail
+          make ps5-all
+          ls -lh build/phantom-daemon.elf build/phantom-hook.fself
+
+      - name: Verify ELF headers & symbols
+        run: |
+          set -euo pipefail
+          readelf -h build/phantom-daemon.elf | head -n 20
+          readelf -Ws build/phantom-daemon.elf | tail -n 10 || true
+
+      - name: Upload PS5 release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhantomVFS-PS5-Commercial-Release
+          path: |
+            build/phantom-daemon.elf
+            build/phantom-hook.fself
+            host/*.py
+          if-no-files-found: error
+          retention-days: 30
