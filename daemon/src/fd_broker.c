@@ -82,7 +82,7 @@ static int get_peer_pid(int sock) {
         return (int)pid;
     }
 #endif
-#if defined(LOCAL_PEERCRED) && defined(PVFS_HAVE_SYS_UCRED_H)
+#if defined(LOCAL_PEERCRED) && defined(PVFS_HAVE_SYS_UCRED_H) && !defined(__PROSPERO__) && !defined(__PS5__)
     struct xucred cred;
     memset(&cred, 0, sizeof(cred));
     socklen_t clen = sizeof(cred);
@@ -98,7 +98,7 @@ static int get_peer_pid(int sock) {
 #endif
     }
 #endif
-#if !defined(LOCAL_PEERPID) && (!defined(LOCAL_PEERCRED) || !defined(PVFS_HAVE_SYS_UCRED_H))
+#if !defined(LOCAL_PEERPID) && (!defined(LOCAL_PEERCRED) || !defined(PVFS_HAVE_SYS_UCRED_H) || defined(__PROSPERO__) || defined(__PS5__))
     (void)sock;
 #endif
 #else
