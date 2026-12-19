@@ -22,6 +22,18 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#if defined(__FreeBSD__) || defined(__PROSPERO__) || defined(__PS5__)
+#include <sys/types.h>
+#if defined(__has_include)
+#if __has_include(<sys/ucred.h>)
+#include <sys/ucred.h>
+#define PVFS_HAVE_SYS_UCRED_H 1
+#endif
+#else
+#include <sys/ucred.h>
+#define PVFS_HAVE_SYS_UCRED_H 1
+#endif
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -70,12 +82,24 @@ static int get_peer_pid(int sock) {
         return (int)pid;
     }
 #endif
-#ifdef LOCAL_PEERCRED
+#if defined(LOCAL_PEERCRED) && defined(PVFS_HAVE_SYS_UCRED_H)
     struct xucred cred;
+    memset(&cred, 0, sizeof(cred));
     socklen_t clen = sizeof(cred);
-    if (getsockopt(sock, 0, LOCAL_PEERCRED, &cred, &clen) == 0 && cred.cr_pid > 0) {
-        return (int)cred.cr_pid;
+    if (getsockopt(sock, 0, LOCAL_PEERCRED, &cred, &clen) == 0 && (size_t)clen == sizeof(cred)) {
+#ifdef XUCRED_VERSION
+        if (cred.cr_version == XUCRED_VERSION && cred.cr_pid > 0) {
+            return (int)cred.cr_pid;
+        }
+#else
+        if (cred.cr_pid > 0) {
+            return (int)cred.cr_pid;
+        }
+#endif
     }
+#endif
+#if !defined(LOCAL_PEERPID) && (!defined(LOCAL_PEERCRED) || !defined(PVFS_HAVE_SYS_UCRED_H))
+    (void)sock;
 #endif
 #else
     (void)sock;
