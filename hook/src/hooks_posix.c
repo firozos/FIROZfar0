@@ -1,32 +1,26 @@
+#if !defined(__PROSPERO__) && !defined(__PS5__) && !defined(__FreeBSD__)
 #define _POSIX_C_SOURCE 200809L
+#endif
 /*
- * PhantomVFS Phase 2: Full LayeredFS + Telemetry POSIX Hooks
- * - Phase 1 Audit Fixes: strict errno save/restore, thread-safe fdtable_lock,
- *   AT_FDCWD normalization, lseek & fcntl(F_DUPFD/F_DUPFD_CLOEXEC) hooks.
- * - Phase 2 LayeredFS:
- *   * stat/lstat/fstatat/access: O(1) zero-IPC PROT_READ Seqlock manifest lookup
- *   * open/openat: WHITEOUT->ENOENT, FILE->real FD via SCM_RIGHTS pool (EROFS on write),
- *     purely virtual DIR (~mods)->PVFS_IPC_OPEN_VDIR + STATE_READING_VIRTUAL_ONLY
- *   * getdents: pvfs_dirmerge_read() with Whiteout EOF loop + virtual injection
+ * PhantomVFS Stage 2: Full LayeredFS + Telemetry POSIX Hooks
+ * - Race-free hook entry/exit gate (pvfs_hook_enter / pvfs_hook_leave) for safe shutdown (BUG-010)
+ * - Per-stream locking on getdents / getdirentries / lseek (zero global fdtable_lock stall, BUG-017)
+ * - Added getdirentries (FreeBSD/PS5 libc readdir) & dlopen (dynamic module patching, BUG-008/016)
+ * - Strict errno save/restore and AT_FDCWD normalization
  */
 #include "pvfs_hook.h"
 #include "pvfs_path.h"
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/types.h>
-#include <stdarg.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
 #include <string.h>
+#include <sys/types.h>
+#include <unistd.h>
 
 _Thread_local uint32_t g_pvfs_tls_in_hook = 0U;
 
 static inline uint16_t clamp_ns(uint64_t dt) {
     return (dt > 65535ULL) ? 65535U : (uint16_t)dt;
-}
-
-static bool is_hook_ready(void) {
-    return atomic_load_explicit(&g_pvfs.active, memory_order_acquire) != 0U &&
-           g_pvfs_tls_in_hook == 0U;
 }
 
 static int normalize_dirfd(int dirfd) {
@@ -36,22 +30,23 @@ static int normalize_dirfd(int dirfd) {
 static void fill_stat_from_snap(struct stat *sb, const pvfs_entry_snapshot_t *snap) {
     if (!sb || !snap) return;
     memset(sb, 0, sizeof(*sb));
-    sb->st_ino   = (ino_t)(0x70000000ULL + (uint64_t)snap->entry_id);
-    sb->st_mode  = (mode_t)snap->mode;
-    sb->st_nlink = (snap->type == PVFS_ENTRY_DIR) ? 2 : 1;
-    sb->st_size  = (off_t)snap->file_size;
+    sb->st_ino     = (ino_t)(0x70000000ULL + (uint64_t)snap->entry_id);
+    sb->st_mode    = (mode_t)snap->mode;
+    sb->st_nlink   = (snap->type == PVFS_ENTRY_DIR) ? 2 : 1;
+    sb->st_size    = (off_t)snap->file_size;
     sb->st_blksize = 4096;
     sb->st_blocks  = (blkcnt_t)((snap->file_size + 511ULL) / 512ULL);
-    sb->st_mtime = (time_t)snap->mtime_sec;
-    sb->st_atime = sb->st_mtime;
-    sb->st_ctime = sb->st_mtime;
+    sb->st_mtime   = (time_t)snap->mtime_sec;
+    sb->st_atime   = sb->st_mtime;
+    sb->st_ctime   = sb->st_mtime;
 }
 
 static int handle_managed_open(const char *norm, const char *orig_path, int dirfd,
                                bool use_openat, int flags, mode_t mode, uint64_t t0) {
     /* 1. Fast O(1) lookup in PROT_READ A/B Seqlock Arena */
+    const pvfs_arena_header_t *arena = atomic_load_explicit(&g_pvfs.arena, memory_order_acquire);
     pvfs_entry_snapshot_t snap;
-    if (g_pvfs.arena && pvfs_manifest_lookup(g_pvfs.arena, norm, &snap) == PVFS_OK) {
+    if (arena && pvfs_manifest_lookup(arena, norm, &snap) == PVFS_OK) {
         if (snap.type == PVFS_ENTRY_WHITEOUT) {
             pvfs_hook_emit_event(PVFS_EV_OPEN, PVFS_RES_WHITEOUT, norm, clamp_ns(pvfs_now_ns() - t0));
             errno = ENOENT;
@@ -127,11 +122,10 @@ int pvfs_hook_open(const char *path, int flags, ...) {
         errno = ENOSYS;
         return -1;
     }
-    if (!is_hook_ready() || !path) {
+    if (!path || !pvfs_hook_enter()) {
         return g_pvfs.orig.real_open(path, flags, mode);
     }
 
-    g_pvfs_tls_in_hook++;
     uint64_t t0 = pvfs_now_ns();
 
     char cwd_copy[PVFS_MAX_PATH];
@@ -151,7 +145,7 @@ int pvfs_hook_open(const char *path, int flags, ...) {
         fd = g_pvfs.orig.real_open(path, flags, mode);
     }
 
-    g_pvfs_tls_in_hook--;
+    pvfs_hook_leave();
     return fd;
 }
 
@@ -168,11 +162,10 @@ int pvfs_hook_openat(int dirfd, const char *path, int flags, ...) {
         errno = ENOSYS;
         return -1;
     }
-    if (!is_hook_ready() || !path) {
+    if (!path || !pvfs_hook_enter()) {
         return g_pvfs.orig.real_openat(dirfd, path, flags, mode);
     }
 
-    g_pvfs_tls_in_hook++;
     uint64_t t0 = pvfs_now_ns();
 
     char base_copy[PVFS_MAX_PATH];
@@ -207,14 +200,15 @@ int pvfs_hook_openat(int dirfd, const char *path, int flags, ...) {
         fd = g_pvfs.orig.real_openat(dirfd, path, flags, mode);
     }
 
-    g_pvfs_tls_in_hook--;
+    pvfs_hook_leave();
     return fd;
 }
 
 static int handle_managed_stat(const char *norm, struct stat *sb, uint64_t t0, bool *handled) {
     *handled = false;
+    const pvfs_arena_header_t *arena = atomic_load_explicit(&g_pvfs.arena, memory_order_acquire);
     pvfs_entry_snapshot_t snap;
-    if (g_pvfs.arena && pvfs_manifest_lookup(g_pvfs.arena, norm, &snap) == PVFS_OK) {
+    if (arena && pvfs_manifest_lookup(arena, norm, &snap) == PVFS_OK) {
         *handled = true;
         if (snap.type == PVFS_ENTRY_WHITEOUT) {
             pvfs_hook_emit_event(PVFS_EV_STAT, PVFS_RES_WHITEOUT, norm, clamp_ns(pvfs_now_ns() - t0));
@@ -233,11 +227,10 @@ int pvfs_hook_stat(const char *path, struct stat *sb) {
         errno = ENOSYS;
         return -1;
     }
-    if (!is_hook_ready() || !path) {
+    if (!path || !pvfs_hook_enter()) {
         return g_pvfs.orig.real_stat(path, sb);
     }
 
-    g_pvfs_tls_in_hook++;
     uint64_t t0 = pvfs_now_ns();
 
     char cwd_copy[PVFS_MAX_PATH];
@@ -254,7 +247,7 @@ int pvfs_hook_stat(const char *path, struct stat *sb) {
         bool handled = false;
         int mrc = handle_managed_stat(norm, sb, t0, &handled);
         if (handled) {
-            g_pvfs_tls_in_hook--;
+            pvfs_hook_leave();
             return mrc;
         }
     }
@@ -266,7 +259,7 @@ int pvfs_hook_stat(const char *path, struct stat *sb) {
         pvfs_hook_emit_event(PVFS_EV_STAT, res, norm, clamp_ns(pvfs_now_ns() - t0));
     }
     errno = saved_errno;
-    g_pvfs_tls_in_hook--;
+    pvfs_hook_leave();
     return rc;
 }
 
@@ -275,11 +268,10 @@ int pvfs_hook_lstat(const char *path, struct stat *sb) {
         errno = ENOSYS;
         return -1;
     }
-    if (!is_hook_ready() || !path) {
+    if (!path || !pvfs_hook_enter()) {
         return g_pvfs.orig.real_lstat(path, sb);
     }
 
-    g_pvfs_tls_in_hook++;
     uint64_t t0 = pvfs_now_ns();
 
     char cwd_copy[PVFS_MAX_PATH];
@@ -296,7 +288,7 @@ int pvfs_hook_lstat(const char *path, struct stat *sb) {
         bool handled = false;
         int mrc = handle_managed_stat(norm, sb, t0, &handled);
         if (handled) {
-            g_pvfs_tls_in_hook--;
+            pvfs_hook_leave();
             return mrc;
         }
     }
@@ -308,7 +300,7 @@ int pvfs_hook_lstat(const char *path, struct stat *sb) {
         pvfs_hook_emit_event(PVFS_EV_STAT, res, norm, clamp_ns(pvfs_now_ns() - t0));
     }
     errno = saved_errno;
-    g_pvfs_tls_in_hook--;
+    pvfs_hook_leave();
     return rc;
 }
 
@@ -317,11 +309,10 @@ int pvfs_hook_fstatat(int dirfd, const char *path, struct stat *sb, int flags) {
         errno = ENOSYS;
         return -1;
     }
-    if (!is_hook_ready() || !path) {
+    if (!path || !pvfs_hook_enter()) {
         return g_pvfs.orig.real_fstatat(dirfd, path, sb, flags);
     }
 
-    g_pvfs_tls_in_hook++;
     uint64_t t0 = pvfs_now_ns();
 
     char base_copy[PVFS_MAX_PATH];
@@ -353,7 +344,7 @@ int pvfs_hook_fstatat(int dirfd, const char *path, struct stat *sb, int flags) {
         bool handled = false;
         int mrc = handle_managed_stat(norm, sb, t0, &handled);
         if (handled) {
-            g_pvfs_tls_in_hook--;
+            pvfs_hook_leave();
             return mrc;
         }
     }
@@ -365,7 +356,7 @@ int pvfs_hook_fstatat(int dirfd, const char *path, struct stat *sb, int flags) {
         pvfs_hook_emit_event(PVFS_EV_STAT, res, norm, clamp_ns(pvfs_now_ns() - t0));
     }
     errno = saved_errno;
-    g_pvfs_tls_in_hook--;
+    pvfs_hook_leave();
     return rc;
 }
 
@@ -374,11 +365,10 @@ int pvfs_hook_access(const char *path, int mode) {
         errno = ENOSYS;
         return -1;
     }
-    if (!is_hook_ready() || !path) {
+    if (!path || !pvfs_hook_enter()) {
         return g_pvfs.orig.real_access(path, mode);
     }
 
-    g_pvfs_tls_in_hook++;
     uint64_t t0 = pvfs_now_ns();
 
     char cwd_copy[PVFS_MAX_PATH];
@@ -391,22 +381,23 @@ int pvfs_hook_access(const char *path, int mode) {
     bool managed = (pvfs_path_normalize(cwd_copy, path, norm, sizeof(norm), &nlen, false) == PVFS_OK) &&
                    pvfs_path_is_managed(norm);
 
-    if (managed && g_pvfs.arena) {
+    const pvfs_arena_header_t *arena = atomic_load_explicit(&g_pvfs.arena, memory_order_acquire);
+    if (managed && arena) {
         pvfs_entry_snapshot_t snap;
-        if (pvfs_manifest_lookup(g_pvfs.arena, norm, &snap) == PVFS_OK) {
+        if (pvfs_manifest_lookup(arena, norm, &snap) == PVFS_OK) {
             if (snap.type == PVFS_ENTRY_WHITEOUT) {
                 pvfs_hook_emit_event(PVFS_EV_STAT, PVFS_RES_WHITEOUT, norm, clamp_ns(pvfs_now_ns() - t0));
                 errno = ENOENT;
-                g_pvfs_tls_in_hook--;
+                pvfs_hook_leave();
                 return -1;
             }
             if ((mode & W_OK) != 0) {
                 errno = EROFS;
-                g_pvfs_tls_in_hook--;
+                pvfs_hook_leave();
                 return -1;
             }
             pvfs_hook_emit_event(PVFS_EV_STAT, PVFS_RES_REDIRECTED, norm, clamp_ns(pvfs_now_ns() - t0));
-            g_pvfs_tls_in_hook--;
+            pvfs_hook_leave();
             return 0;
         }
     }
@@ -418,7 +409,7 @@ int pvfs_hook_access(const char *path, int mode) {
         pvfs_hook_emit_event(PVFS_EV_STAT, res, norm, clamp_ns(pvfs_now_ns() - t0));
     }
     errno = saved_errno;
-    g_pvfs_tls_in_hook--;
+    pvfs_hook_leave();
     return rc;
 }
 
@@ -427,12 +418,11 @@ int pvfs_hook_close(int fd) {
         errno = ENOSYS;
         return -1;
     }
-    if (is_hook_ready()) {
-        g_pvfs_tls_in_hook++;
+    if (pvfs_hook_enter()) {
         pthread_mutex_lock(&g_pvfs.fdtable_lock);
         pvfs_fdtable_close(&g_pvfs.fdtable, fd);
         pthread_mutex_unlock(&g_pvfs.fdtable_lock);
-        g_pvfs_tls_in_hook--;
+        pvfs_hook_leave();
     }
     return g_pvfs.orig.real_close(fd);
 }
@@ -444,12 +434,11 @@ int pvfs_hook_dup(int oldfd) {
     }
     int newfd = g_pvfs.orig.real_dup(oldfd);
     int saved_errno = errno;
-    if (newfd >= 0 && is_hook_ready()) {
-        g_pvfs_tls_in_hook++;
+    if (newfd >= 0 && pvfs_hook_enter()) {
         pthread_mutex_lock(&g_pvfs.fdtable_lock);
         (void)pvfs_fdtable_dup(&g_pvfs.fdtable, oldfd, newfd);
         pthread_mutex_unlock(&g_pvfs.fdtable_lock);
-        g_pvfs_tls_in_hook--;
+        pvfs_hook_leave();
     }
     errno = saved_errno;
     return newfd;
@@ -462,12 +451,11 @@ int pvfs_hook_dup2(int oldfd, int newfd) {
     }
     int rc = g_pvfs.orig.real_dup2(oldfd, newfd);
     int saved_errno = errno;
-    if (rc >= 0 && is_hook_ready()) {
-        g_pvfs_tls_in_hook++;
+    if (rc >= 0 && pvfs_hook_enter()) {
         pthread_mutex_lock(&g_pvfs.fdtable_lock);
         (void)pvfs_fdtable_dup(&g_pvfs.fdtable, oldfd, rc);
         pthread_mutex_unlock(&g_pvfs.fdtable_lock);
-        g_pvfs_tls_in_hook--;
+        pvfs_hook_leave();
     }
     errno = saved_errno;
     return rc;
@@ -489,18 +477,17 @@ int pvfs_hook_fcntl(int fd, int cmd, ...) {
         rc = g_pvfs.orig.real_fcntl(fd, cmd, arg);
     }
     int saved_errno = errno;
-    if (rc >= 0 && is_hook_ready()) {
+    if (rc >= 0 && pvfs_hook_enter()) {
         bool is_dup = (cmd == F_DUPFD);
 #ifdef F_DUPFD_CLOEXEC
         if (cmd == F_DUPFD_CLOEXEC) is_dup = true;
 #endif
         if (is_dup) {
-            g_pvfs_tls_in_hook++;
             pthread_mutex_lock(&g_pvfs.fdtable_lock);
             (void)pvfs_fdtable_dup(&g_pvfs.fdtable, fd, rc);
             pthread_mutex_unlock(&g_pvfs.fdtable_lock);
-            g_pvfs_tls_in_hook--;
         }
+        pvfs_hook_leave();
     }
     errno = saved_errno;
     return rc;
@@ -513,12 +500,22 @@ int64_t pvfs_hook_lseek(int fd, int64_t offset, int whence) {
     }
     int64_t rc = g_pvfs.orig.real_lseek(fd, offset, whence);
     int saved_errno = errno;
-    if (rc >= 0 && is_hook_ready()) {
-        g_pvfs_tls_in_hook++;
+    if (rc >= 0 && pvfs_hook_enter()) {
+        pvfs_dir_stream_t *st = NULL;
         pthread_mutex_lock(&g_pvfs.fdtable_lock);
-        pvfs_fdtable_lseek(&g_pvfs.fdtable, fd, offset, whence);
+        int slot = pvfs_fdtable_pin_stream(&g_pvfs.fdtable, fd, &st);
         pthread_mutex_unlock(&g_pvfs.fdtable_lock);
-        g_pvfs_tls_in_hook--;
+
+        if (slot >= 0 && st) {
+            pthread_mutex_lock(&g_pvfs.stream_locks[slot]);
+            pvfs_fdtable_lseek_stream(st, offset, whence);
+            pthread_mutex_unlock(&g_pvfs.stream_locks[slot]);
+
+            pthread_mutex_lock(&g_pvfs.fdtable_lock);
+            pvfs_fdtable_unpin_stream(&g_pvfs.fdtable, slot);
+            pthread_mutex_unlock(&g_pvfs.fdtable_lock);
+        }
+        pvfs_hook_leave();
     }
     errno = saved_errno;
     return rc;
@@ -531,8 +528,7 @@ int pvfs_hook_chdir(const char *path) {
     }
     int rc = g_pvfs.orig.real_chdir(path);
     int saved_errno = errno;
-    if (rc == 0 && path && is_hook_ready()) {
-        g_pvfs_tls_in_hook++;
+    if (rc == 0 && path && pvfs_hook_enter()) {
         pthread_mutex_lock(&g_pvfs.fdtable_lock);
         char norm[PVFS_MAX_PATH];
         size_t nlen = 0;
@@ -540,7 +536,7 @@ int pvfs_hook_chdir(const char *path) {
             (void)pvfs_fdtable_set_cwd(&g_pvfs.fdtable, norm);
         }
         pthread_mutex_unlock(&g_pvfs.fdtable_lock);
-        g_pvfs_tls_in_hook--;
+        pvfs_hook_leave();
     }
     errno = saved_errno;
     return rc;
@@ -558,37 +554,139 @@ int64_t pvfs_hook_getdents(int fd, char *buf, size_t nbytes) {
         errno = ENOSYS;
         return -1;
     }
-    if (!is_hook_ready()) {
+    if (!pvfs_hook_enter()) {
         return g_pvfs.orig.real_getdents(fd, buf, nbytes);
     }
 
-    g_pvfs_tls_in_hook++;
     uint64_t t0 = pvfs_now_ns();
 
+    /* Per-stream locking (BUG-017): pin under fdtable_lock, release immediately! */
+    pvfs_dir_stream_t *st = NULL;
     pthread_mutex_lock(&g_pvfs.fdtable_lock);
-    pvfs_dir_stream_t *st = pvfs_fdtable_get_stream(&g_pvfs.fdtable, fd);
+    int slot = pvfs_fdtable_pin_stream(&g_pvfs.fdtable, fd, &st);
+    pthread_mutex_unlock(&g_pvfs.fdtable_lock);
+
+    const pvfs_arena_header_t *arena = atomic_load_explicit(&g_pvfs.arena, memory_order_acquire);
     int64_t rc;
     int saved_errno = 0;
 
-    if (st && g_pvfs.arena) {
-        rc = pvfs_dirmerge_read(g_pvfs.arena, st, fd, buf, nbytes,
+    if (slot >= 0 && st && arena) {
+        char path_copy[PVFS_MAX_PATH];
+        pthread_mutex_lock(&g_pvfs.stream_locks[slot]);
+        rc = pvfs_dirmerge_read(arena, st, fd, buf, nbytes,
                                 g_pvfs.abi, real_getdents_bridge, NULL);
         if (rc < 0) {
             saved_errno = (int)(-rc);
             rc = -1;
         }
+        memcpy(path_copy, st->norm_path, sizeof(path_copy));
+        pthread_mutex_unlock(&g_pvfs.stream_locks[slot]);
+
+        pthread_mutex_lock(&g_pvfs.fdtable_lock);
+        pvfs_fdtable_unpin_stream(&g_pvfs.fdtable, slot);
+        pthread_mutex_unlock(&g_pvfs.fdtable_lock);
+
         if (rc > 0) {
             pvfs_hook_emit_event(PVFS_EV_GETDENTS, PVFS_RES_INJECTED,
-                                 st->norm_path, clamp_ns(pvfs_now_ns() - t0));
+                                 path_copy, clamp_ns(pvfs_now_ns() - t0));
         }
-        pthread_mutex_unlock(&g_pvfs.fdtable_lock);
     } else {
-        pthread_mutex_unlock(&g_pvfs.fdtable_lock);
+        if (slot >= 0) {
+            pthread_mutex_lock(&g_pvfs.fdtable_lock);
+            pvfs_fdtable_unpin_stream(&g_pvfs.fdtable, slot);
+            pthread_mutex_unlock(&g_pvfs.fdtable_lock);
+        }
         rc = g_pvfs.orig.real_getdents(fd, buf, nbytes);
         saved_errno = errno;
     }
 
     if (rc < 0) errno = saved_errno;
-    g_pvfs_tls_in_hook--;
+    pvfs_hook_leave();
     return rc;
+}
+
+typedef struct {
+    long *basep;
+} getdirentries_bridge_ctx_t;
+
+static int64_t real_getdirentries_bridge(int dirfd, void *buf, size_t nbytes, void *user_ctx) {
+    getdirentries_bridge_ctx_t *ctx = (getdirentries_bridge_ctx_t *)user_ctx;
+    if (!g_pvfs.orig.real_getdirentries) return 0;
+    int r = g_pvfs.orig.real_getdirentries(dirfd, (char *)buf, (int)nbytes, ctx ? ctx->basep : NULL);
+    return (r < 0) ? -errno : (int64_t)r;
+}
+
+int pvfs_hook_getdirentries(int fd, char *buf, int nbytes, long *basep) {
+    if (!g_pvfs.orig.real_getdirentries) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (nbytes <= 0 || !pvfs_hook_enter()) {
+        return g_pvfs.orig.real_getdirentries(fd, buf, nbytes, basep);
+    }
+
+    uint64_t t0 = pvfs_now_ns();
+
+    pvfs_dir_stream_t *st = NULL;
+    pthread_mutex_lock(&g_pvfs.fdtable_lock);
+    int slot = pvfs_fdtable_pin_stream(&g_pvfs.fdtable, fd, &st);
+    pthread_mutex_unlock(&g_pvfs.fdtable_lock);
+
+    const pvfs_arena_header_t *arena = atomic_load_explicit(&g_pvfs.arena, memory_order_acquire);
+    int rc;
+    int saved_errno = 0;
+
+    if (slot >= 0 && st && arena) {
+        char path_copy[PVFS_MAX_PATH];
+        getdirentries_bridge_ctx_t bctx = { .basep = basep };
+        pthread_mutex_lock(&g_pvfs.stream_locks[slot]);
+        bool was_virt = (st->state == PVFS_DIR_STATE_READING_VIRT ||
+                         st->state == PVFS_DIR_STATE_VIRTUAL_ONLY);
+        int64_t r = pvfs_dirmerge_read(arena, st, fd, buf, (size_t)nbytes,
+                                       g_pvfs.abi, real_getdirentries_bridge, &bctx);
+        if (r < 0) {
+            saved_errno = (int)(-r);
+            rc = -1;
+        } else {
+            rc = (int)r;
+            if (was_virt && basep && rc > 0) {
+                *basep += (long)rc;
+            }
+        }
+        memcpy(path_copy, st->norm_path, sizeof(path_copy));
+        pthread_mutex_unlock(&g_pvfs.stream_locks[slot]);
+
+        pthread_mutex_lock(&g_pvfs.fdtable_lock);
+        pvfs_fdtable_unpin_stream(&g_pvfs.fdtable, slot);
+        pthread_mutex_unlock(&g_pvfs.fdtable_lock);
+
+        if (rc > 0) {
+            pvfs_hook_emit_event(PVFS_EV_GETDENTS, PVFS_RES_INJECTED,
+                                 path_copy, clamp_ns(pvfs_now_ns() - t0));
+        }
+    } else {
+        if (slot >= 0) {
+            pthread_mutex_lock(&g_pvfs.fdtable_lock);
+            pvfs_fdtable_unpin_stream(&g_pvfs.fdtable, slot);
+            pthread_mutex_unlock(&g_pvfs.fdtable_lock);
+        }
+        rc = g_pvfs.orig.real_getdirentries(fd, buf, nbytes, basep);
+        saved_errno = errno;
+    }
+
+    if (rc < 0) errno = saved_errno;
+    pvfs_hook_leave();
+    return rc;
+}
+
+void *pvfs_hook_dlopen(const char *path, int mode) {
+    if (!g_pvfs.orig.real_dlopen) {
+        return NULL;
+    }
+    void *h = g_pvfs.orig.real_dlopen(path, mode);
+    if (h != NULL && pvfs_hook_enter()) {
+        (void)pvfs_got_repatch_new_modules();
+        pvfs_hook_leave();
+    }
+    return h;
 }

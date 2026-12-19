@@ -2,6 +2,12 @@
 #include "pvfs_hash.h"
 #include <string.h>
 
+static uint64_t hash_seen_name(const char *name, size_t len, bool ci) {
+    uint64_t h = ci ? pvfs_xxh64_ci(name, len, 0x123456789ABCDEF0ULL)
+                    : pvfs_xxh64(name, len, 0x123456789ABCDEF0ULL);
+    return (h == 0ULL) ? 1ULL : h; /* 0 is empty-slot sentinel */
+}
+
 void pvfs_fdtable_init(pvfs_fdtable_t *tbl) {
     if (!tbl) return;
     for (uint32_t i = 0; i < PVFS_MAX_FD_MAP; ++i) {
@@ -51,6 +57,8 @@ pvfs_status_t pvfs_fdtable_open_dir(
     st->refcount = 1U;
     st->state = virtual_only ? PVFS_DIR_STATE_VIRTUAL_ONLY : PVFS_DIR_STATE_READING_REAL;
     st->virt_cursor = 0U;
+    st->seen_count = 0U;
+    st->virt_dot_stage = 0U;
     memcpy(st->norm_path, norm_path, len + 1U);
 
     tbl->fd_to_slot[dirfd] = (int16_t)slot;
@@ -97,14 +105,15 @@ void pvfs_fdtable_close(pvfs_fdtable_t *tbl, int fd) {
     }
 }
 
-void pvfs_fdtable_lseek(pvfs_fdtable_t *tbl, int dirfd, int64_t offset, int whence) {
-    pvfs_dir_stream_t *st = pvfs_fdtable_get_stream(tbl, dirfd);
+void pvfs_fdtable_lseek_stream(pvfs_dir_stream_t *st, int64_t offset, int whence) {
     if (!st) return;
 
     /* SEEK_SET == 0 on both Linux and FreeBSD/PS5 */
     if (whence == 0 && offset == 0) {
         st->virt_cursor = 0U;
-        memset(st->seen_bits, 0, sizeof(st->seen_bits));
+        st->virt_dot_stage = 0U;
+        st->seen_count = 0U;
+        memset(st->seen_hashes, 0, sizeof(st->seen_hashes));
         if (st->state != PVFS_DIR_STATE_VIRTUAL_ONLY) {
             st->state = PVFS_DIR_STATE_READING_REAL;
         }
@@ -112,6 +121,11 @@ void pvfs_fdtable_lseek(pvfs_fdtable_t *tbl, int dirfd, int64_t offset, int when
         /* Arbitrary opaque seekdir cookie -> safe passthrough */
         st->state = PVFS_DIR_STATE_PASSTHROUGH;
     }
+}
+
+void pvfs_fdtable_lseek(pvfs_fdtable_t *tbl, int dirfd, int64_t offset, int whence) {
+    pvfs_dir_stream_t *st = pvfs_fdtable_get_stream(tbl, dirfd);
+    pvfs_fdtable_lseek_stream(st, offset, whence);
 }
 
 const char *pvfs_fdtable_resolve_base(const pvfs_fdtable_t *tbl, int dirfd) {
@@ -148,27 +162,70 @@ pvfs_dir_stream_t *pvfs_fdtable_get_stream(pvfs_fdtable_t *tbl, int dirfd) {
     return &tbl->pool[slot];
 }
 
+int pvfs_fdtable_pin_stream(pvfs_fdtable_t *tbl, int dirfd, pvfs_dir_stream_t **out_stream) {
+    if (out_stream) *out_stream = NULL;
+    if (!tbl || pvfs_is_fdcwd(dirfd) || dirfd >= (int)PVFS_MAX_FD_MAP) {
+        return -1;
+    }
+    int16_t slot = tbl->fd_to_slot[dirfd];
+    if (slot < 0 || slot >= (int16_t)PVFS_DIR_POOL_SIZE) {
+        return -1;
+    }
+    tbl->pool[slot].refcount++;
+    if (out_stream) *out_stream = &tbl->pool[slot];
+    return (int)slot;
+}
+
+void pvfs_fdtable_unpin_stream(pvfs_fdtable_t *tbl, int slot) {
+    if (!tbl || slot < 0 || slot >= (int)PVFS_DIR_POOL_SIZE) {
+        return;
+    }
+    if (tbl->pool[slot].refcount > 0U) {
+        tbl->pool[slot].refcount--;
+        if (tbl->pool[slot].refcount == 0U) {
+            tbl->pool[slot].state = PVFS_DIR_STATE_UNUSED;
+        }
+    }
+}
+
 void pvfs_dir_mark_seen(pvfs_dir_stream_t *st, const char *name, size_t len, bool ci) {
     if (!st || !name) return;
-    uint64_t h1 = ci ? pvfs_xxh64_ci(name, len, 0x123456789ABCDEF0ULL)
-                     : pvfs_xxh64(name, len, 0x123456789ABCDEF0ULL);
-    uint64_t h2 = ci ? pvfs_xxh64_ci(name, len, 0xFEDCBA9876543210ULL)
-                     : pvfs_xxh64(name, len, 0xFEDCBA9876543210ULL);
-    uint32_t b1 = (uint32_t)(h1 & (PVFS_SEEN_HASH_BITS - 1U));
-    uint32_t b2 = (uint32_t)(h2 & (PVFS_SEEN_HASH_BITS - 1U));
-    st->seen_bits[b1 >> 6U] |= (1ULL << (b1 & 63U));
-    st->seen_bits[b2 >> 6U] |= (1ULL << (b2 & 63U));
+    if (st->seen_count >= PVFS_SEEN_SET_CAP - 1U) return;
+
+    uint64_t h = hash_seen_name(name, len, ci);
+    uint32_t mask = PVFS_SEEN_SET_CAP - 1U;
+    uint32_t idx = (uint32_t)(h & (uint64_t)mask);
+
+    for (uint32_t probe = 0; probe < PVFS_SEEN_SET_CAP; ++probe) {
+        uint64_t cur = st->seen_hashes[idx];
+        if (cur == h) {
+            return; /* already present */
+        }
+        if (cur == 0ULL) {
+            st->seen_hashes[idx] = h;
+            st->seen_count++;
+            return;
+        }
+        idx = (idx + 1U) & mask;
+    }
 }
 
 bool pvfs_dir_is_seen(const pvfs_dir_stream_t *st, const char *name, size_t len, bool ci) {
-    if (!st || !name) return false;
-    uint64_t h1 = ci ? pvfs_xxh64_ci(name, len, 0x123456789ABCDEF0ULL)
-                     : pvfs_xxh64(name, len, 0x123456789ABCDEF0ULL);
-    uint64_t h2 = ci ? pvfs_xxh64_ci(name, len, 0xFEDCBA9876543210ULL)
-                     : pvfs_xxh64(name, len, 0xFEDCBA9876543210ULL);
-    uint32_t b1 = (uint32_t)(h1 & (PVFS_SEEN_HASH_BITS - 1U));
-    uint32_t b2 = (uint32_t)(h2 & (PVFS_SEEN_HASH_BITS - 1U));
-    bool m1 = (st->seen_bits[b1 >> 6U] & (1ULL << (b1 & 63U))) != 0ULL;
-    bool m2 = (st->seen_bits[b2 >> 6U] & (1ULL << (b2 & 63U))) != 0ULL;
-    return m1 && m2;
+    if (!st || !name || st->seen_count == 0U) return false;
+
+    uint64_t h = hash_seen_name(name, len, ci);
+    uint32_t mask = PVFS_SEEN_SET_CAP - 1U;
+    uint32_t idx = (uint32_t)(h & (uint64_t)mask);
+
+    for (uint32_t probe = 0; probe < PVFS_SEEN_SET_CAP; ++probe) {
+        uint64_t cur = st->seen_hashes[idx];
+        if (cur == h) {
+            return true;
+        }
+        if (cur == 0ULL) {
+            return false;
+        }
+        idx = (idx + 1U) & mask;
+    }
+    return false;
 }

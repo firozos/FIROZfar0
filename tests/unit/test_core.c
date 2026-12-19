@@ -216,8 +216,16 @@ static void test_dirmerge_whiteout_and_virtual_dir(void) {
     int64_t vn1 = pvfs_dirmerge_read(arena, vst, 11, buf, sizeof(buf), PVFS_ABI_PS5_NATIVE,
                                      NULL, NULL);
     assert(vn1 > 0);
-    pvfs_dirent_ps5_t *vd2 = (pvfs_dirent_ps5_t *)buf;
-    assert(strcmp(vd2->d_name, "Extra_P.pak") == 0);
+    int found_dot = 0, found_dotdot = 0, found_extra = 0;
+    size_t voff = 0;
+    while (voff < (size_t)vn1) {
+        pvfs_dirent_ps5_t *vd2 = (pvfs_dirent_ps5_t *)(buf + voff);
+        if (strcmp(vd2->d_name, ".") == 0 && vd2->d_type == PVFS_DT_DIR) found_dot = 1;
+        if (strcmp(vd2->d_name, "..") == 0 && vd2->d_type == PVFS_DT_DIR) found_dotdot = 1;
+        if (strcmp(vd2->d_name, "Extra_P.pak") == 0) found_extra = 1;
+        voff += vd2->d_reclen;
+    }
+    assert(found_dot && found_dotdot && found_extra);
 
     free(mem);
     printf("[PASS] test_dirmerge_whiteout_and_virtual_dir\n");
@@ -287,14 +295,21 @@ static void test_phase0_audit_regressions(void) {
     assert(pvfs_fdtable_open_dir(&tbl, 12, "/app0/Paks", true) == PVFS_OK);
     pvfs_dir_stream_t *st = pvfs_fdtable_get_stream(&tbl, 12);
     uint8_t tiny_buf[48]; /* fits only 1 PS5 dirent at a time */
-    int seen_count = 0;
+    int seen_count = 0, seen_dots = 0;
     for (;;) {
         int64_t n = pvfs_dirmerge_read(arena, st, 12, tiny_buf, sizeof(tiny_buf),
                                        PVFS_ABI_PS5_NATIVE, NULL, NULL);
         if (n == 0) break;
         assert(n > 0);
-        seen_count++;
+        size_t o = 0;
+        while (o < (size_t)n) {
+            pvfs_dirent_ps5_t *de = (pvfs_dirent_ps5_t *)(tiny_buf + o);
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) seen_dots++;
+            else seen_count++;
+            o += de->d_reclen;
+        }
     }
+    assert(seen_dots == 2);  /* '.' and '..' synthesized for VIRTUAL_ONLY (BUG-028) */
     assert(seen_count == 2); /* sub.pak (deduped!) + b_file.pak (hide.mp4 skipped!) */
 
     free(mem);

@@ -1,4 +1,6 @@
+#if !defined(__PROSPERO__) && !defined(__PS5__) && !defined(__FreeBSD__)
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "pvfs_hook.h"
 
 #include <arpa/inet.h>

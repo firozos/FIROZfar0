@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-PhantomVFS Phase 1: Live UDP I/O Telemetry Inspector (PC / Linux / macOS / Termux)
+PhantomVFS Stage 2: Hardened Live UDP I/O Telemetry Inspector (PC / Linux / macOS / Termux)
 Zero external dependencies — uses Python 3 standard library only.
 
 Features:
 - Decodes compact binary pvfs_telemetry_pkt_t packets on UDP port 9942
+- Strictly enforces path_len <= 256 and HDR_SIZE + path_len <= len(data) (BUG-042)
+- Sanitizes control characters and ANSI escape sequences before terminal output
 - Filters by file extension (e.g. --ext .locres,.pak,.ttf,.bnk)
-- Highlights Kraken/APR hardware reads (APR_BYPASS) so modders immediately see
-  which assets bypass POSIX I/O
+- Highlights Kraken/APR hardware reads (APR_BYPASS)
 - Exports unique discovered game paths to JSON (--export-tree paths.json)
 """
 import argparse
@@ -21,6 +22,7 @@ from typing import Dict, Set, Tuple
 PVFS_UDP_MAGIC = 0x544C5650  # "PVLT"
 HDR_FMT = "<IIQIHHBBBB"
 HDR_SIZE = struct.calcsize(HDR_FMT)  # 28 bytes
+MAX_PATH_LEN = 256
 
 OP_NAMES = {
     1: "OPEN",
@@ -54,6 +56,18 @@ COLORS = {
 }
 
 
+def sanitize_terminal_text(text: str) -> str:
+    """Escape C0/C1 control bytes and ESC sequences to prevent terminal injection (BUG-042)."""
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or (0x80 <= code <= 0x9F):
+            out.append(f"\\x{code:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def decode_packet(data: bytes) -> Dict[str, object]:
     if len(data) < HDR_SIZE:
         raise ValueError(f"Packet too short: {len(data)} < {HDR_SIZE}")
@@ -62,8 +76,14 @@ def decode_packet(data: bytes) -> Dict[str, object]:
     )
     if magic != PVFS_UDP_MAGIC:
         raise ValueError(f"Invalid magic: 0x{magic:08X}")
+    if path_len > MAX_PATH_LEN:
+        raise ValueError(f"Invalid path_len: {path_len} > {MAX_PATH_LEN}")
+    if HDR_SIZE + path_len > len(data):
+        raise ValueError(f"Truncated packet: {HDR_SIZE + path_len} > {len(data)}")
+
     raw_path = data[HDR_SIZE : HDR_SIZE + path_len]
-    path = raw_path.decode("utf-8", errors="replace").rstrip("\x00")
+    decoded = raw_path.decode("utf-8", errors="replace").rstrip("\x00")
+    path = sanitize_terminal_text(decoded)
     return {
         "seq": seq,
         "timestamp_us": ts_us,

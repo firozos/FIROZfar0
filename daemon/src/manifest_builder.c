@@ -2,12 +2,14 @@
  * PhantomVFS Phase 2: Manifest Builder & Layer Conflict Detector
  * - Recursively scans enabled mod layers (app0/ and patch0/ trees)
  * - Detects "*.pvfs_hide" markers and emits PVFS_ENTRY_WHITEOUT records
- * - Auto-synthesizes parent PVFS_ENTRY_DIR records so purely virtual folders (~mods) work
- * - Resolves layer conflicts by priority and records them in catalog->conflicts[]
- * - Atomically publishes into inactive A/B Seqlock Arena slot
+ * - O(N) open-addressed xxHash64 deduplication table (BUG-035)
+ * - 2-slot A/B catalog + monotonic entry_id populated BEFORE arena publish (BUG-006)
  */
+#if !defined(__PROSPERO__) && !defined(__PS5__) && !defined(__FreeBSD__)
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "pvfs_daemon.h"
+#include "pvfs_hash.h"
 #include "pvfs_path.h"
 
 #include <dirent.h>
@@ -24,6 +26,7 @@ typedef struct {
     char     norm_path[PVFS_MAX_PATH];
     char     real_path[PVFS_MAX_PATH];
     char     layer_id[128];
+    uint64_t path_hash;
     uint64_t file_size;
     int64_t  mtime_sec;
     uint32_t mode;
@@ -35,6 +38,9 @@ typedef struct {
     scanned_item_t *items;
     uint32_t        count;
     uint32_t        cap;
+    /* Open-addressed hash index: stores (item_index + 1), 0 = empty (BUG-035) */
+    uint32_t       *ht;
+    uint32_t        ht_cap;
 } scan_list_t;
 
 void pvfs_catalog_init(pvfs_manifest_catalog_t *cat) {
@@ -42,13 +48,16 @@ void pvfs_catalog_init(pvfs_manifest_catalog_t *cat) {
     memset(cat, 0, sizeof(*cat));
     pthread_rwlock_init(&cat->lock, NULL);
     cat->lock_init = true;
+    cat->next_entry_id = 1U;
 }
 
 void pvfs_catalog_free(pvfs_manifest_catalog_t *cat) {
     if (!cat) return;
     if (cat->lock_init) {
         pthread_rwlock_wrlock(&cat->lock);
-        free(cat->entries);
+        free(cat->gens[0].entries);
+        free(cat->gens[1].entries);
+        memset(cat->gens, 0, sizeof(cat->gens));
         cat->entries = NULL;
         cat->entry_count = 0U;
         cat->entry_cap = 0U;
@@ -57,24 +66,61 @@ void pvfs_catalog_free(pvfs_manifest_catalog_t *cat) {
         pthread_rwlock_destroy(&cat->lock);
         cat->lock_init = false;
     } else {
-        free(cat->entries);
+        free(cat->gens[0].entries);
+        free(cat->gens[1].entries);
         memset(cat, 0, sizeof(*cat));
     }
+}
+
+static bool search_gen_for_entry(const pvfs_catalog_gen_t *gen, uint32_t entry_id, char *out_path, size_t out_cap) {
+    if (!gen || !gen->entries || gen->entry_count == 0U) return false;
+    /* Entries within a generation have monotonically increasing entry_ids -> binary search! */
+    uint32_t lo = 0U;
+    uint32_t hi = gen->entry_count;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1U);
+        uint32_t mid_id = gen->entries[mid].entry_id;
+        if (mid_id < entry_id) {
+            lo = mid + 1U;
+        } else if (mid_id > entry_id) {
+            hi = mid;
+        } else {
+            snprintf(out_path, out_cap, "%s", gen->entries[mid].real_path);
+            return true;
+        }
+    }
+    return false;
 }
 
 bool pvfs_catalog_copy_path(pvfs_manifest_catalog_t *cat, uint32_t entry_id, char *out_path, size_t out_cap) {
     if (!cat || !out_path || out_cap == 0U || entry_id == 0U) return false;
     bool found = false;
     if (cat->lock_init) pthread_rwlock_rdlock(&cat->lock);
-    for (uint32_t i = 0; i < cat->entry_count; ++i) {
-        if (cat->entries[i].entry_id == entry_id) {
-            snprintf(out_path, out_cap, "%s", cat->entries[i].real_path);
-            found = true;
-            break;
-        }
+    uint32_t cur = cat->active_gen_idx & 1U;
+    found = search_gen_for_entry(&cat->gens[cur], entry_id, out_path, out_cap);
+    if (!found) {
+        /* Fallback to previous epoch's catalog slot during in-flight hot-reload (BUG-006) */
+        found = search_gen_for_entry(&cat->gens[cur ^ 1U], entry_id, out_path, out_cap);
     }
     if (cat->lock_init) pthread_rwlock_unlock(&cat->lock);
     return found;
+}
+
+static bool scan_list_rehash(scan_list_t *list, uint32_t new_ht_cap) {
+    uint32_t *nht = (uint32_t *)calloc(new_ht_cap, sizeof(uint32_t));
+    if (!nht) return false;
+    uint32_t mask = new_ht_cap - 1U;
+    for (uint32_t i = 0; i < list->count; ++i) {
+        uint32_t slot = (uint32_t)(list->items[i].path_hash & (uint64_t)mask);
+        while (nht[slot] != 0U) {
+            slot = (slot + 1U) & mask;
+        }
+        nht[slot] = i + 1U;
+    }
+    free(list->ht);
+    list->ht = nht;
+    list->ht_cap = new_ht_cap;
+    return true;
 }
 
 static bool scan_list_push(scan_list_t *list, const scanned_item_t *item) {
@@ -85,7 +131,19 @@ static bool scan_list_push(scan_list_t *list, const scanned_item_t *item) {
         list->items = ni;
         list->cap = ncap;
     }
-    list->items[list->count++] = *item;
+    if (list->ht_cap == 0U || (list->count + 1U) * 2U >= list->ht_cap) {
+        uint32_t nht_cap = (list->ht_cap == 0U) ? 128U : (list->ht_cap * 2U);
+        if (!scan_list_rehash(list, nht_cap)) return false;
+    }
+    uint32_t idx = list->count++;
+    list->items[idx] = *item;
+
+    uint32_t mask = list->ht_cap - 1U;
+    uint32_t slot = (uint32_t)(item->path_hash & (uint64_t)mask);
+    while (list->ht[slot] != 0U) {
+        slot = (slot + 1U) & mask;
+    }
+    list->ht[slot] = idx + 1U;
     return true;
 }
 
@@ -105,24 +163,36 @@ static void record_conflict(
 static void upsert_scanned_item(
     scan_list_t *list,
     pvfs_manifest_catalog_t *cat,
-    const scanned_item_t *cand,
+    scanned_item_t *cand,
     bool fold_lower
 ) {
-    for (uint32_t i = 0; i < list->count; ++i) {
-        bool eq = fold_lower ? (strcasecmp(list->items[i].norm_path, cand->norm_path) == 0)
-                             : (strcmp(list->items[i].norm_path, cand->norm_path) == 0);
-        if (eq) {
-            /* Directories from multiple layers merge silently without conflict */
-            if (list->items[i].type == PVFS_ENTRY_DIR && cand->type == PVFS_ENTRY_DIR) {
-                return;
+    size_t plen = strlen(cand->norm_path);
+    cand->path_hash = fold_lower ? pvfs_xxh64_ci(cand->norm_path, plen, PVFS_HASH_SEED)
+                                 : pvfs_xxh64(cand->norm_path, plen, PVFS_HASH_SEED);
+
+    if (list->ht_cap > 0U) {
+        uint32_t mask = list->ht_cap - 1U;
+        uint32_t slot = (uint32_t)(cand->path_hash & (uint64_t)mask);
+        while (list->ht[slot] != 0U) {
+            uint32_t i = list->ht[slot] - 1U;
+            if (list->items[i].path_hash == cand->path_hash) {
+                bool eq = fold_lower ? (strcasecmp(list->items[i].norm_path, cand->norm_path) == 0)
+                                     : (strcmp(list->items[i].norm_path, cand->norm_path) == 0);
+                if (eq) {
+                    /* Directories from multiple layers merge silently without conflict */
+                    if (list->items[i].type == PVFS_ENTRY_DIR && cand->type == PVFS_ENTRY_DIR) {
+                        return;
+                    }
+                    if (cand->layer_prio >= list->items[i].layer_prio) {
+                        record_conflict(cat, cand->norm_path, cand->layer_id, list->items[i].layer_id);
+                        list->items[i] = *cand;
+                    } else {
+                        record_conflict(cat, cand->norm_path, list->items[i].layer_id, cand->layer_id);
+                    }
+                    return;
+                }
             }
-            if (cand->layer_prio >= list->items[i].layer_prio) {
-                record_conflict(cat, cand->norm_path, cand->layer_id, list->items[i].layer_id);
-                list->items[i] = *cand;
-            } else {
-                record_conflict(cat, cand->norm_path, list->items[i].layer_id, cand->layer_id);
-            }
-            return;
+            slot = (slot + 1U) & mask;
         }
     }
     (void)scan_list_push(list, cand);
@@ -209,6 +279,7 @@ pvfs_status_t pvfs_manifest_build_and_publish(
     uint32_t arena_flags
 ) {
     if (!arena || !cat) return PVFS_ERR_INVAL;
+    if (layer_count > 0U && !layers) return PVFS_ERR_INVAL;
 
     bool fold_lower = (arena_flags & PVFS_FLAG_CASE_INSENSITIVE) != 0U;
     pvfs_manifest_catalog_t tmp_cat;
@@ -236,12 +307,23 @@ pvfs_status_t pvfs_manifest_build_and_publish(
             free(b_items);
             free(new_entries);
             free(list.items);
+            free(list.ht);
             return PVFS_ERR_NOMEM;
         }
     }
 
+    /* Reserve strictly monotonic entry_id range so IDs are NEVER reused across adjacent epochs (BUG-006) */
+    if (cat->lock_init) pthread_rwlock_wrlock(&cat->lock);
+    uint32_t base_eid = cat->next_entry_id;
+    if (base_eid == 0U || (UINT32_MAX - base_eid) <= list.count) {
+        base_eid = 1U;
+    }
+    cat->next_entry_id = base_eid + list.count + 1U;
+    uint32_t inactive = (cat->active_gen_idx & 1U) ^ 1U;
+    if (cat->lock_init) pthread_rwlock_unlock(&cat->lock);
+
     for (uint32_t i = 0; i < list.count; ++i) {
-        uint32_t eid = i + 1U;
+        uint32_t eid = base_eid + i;
         b_items[i].norm_path    = list.items[i].norm_path;
         b_items[i].staging_path = list.items[i].real_path;
         b_items[i].file_size    = list.items[i].file_size;
@@ -258,19 +340,37 @@ pvfs_status_t pvfs_manifest_build_and_publish(
                  list.items[i].real_path);
     }
 
+    /* Populate INACTIVE catalog slot BEFORE publishing arena (active slot remains intact!) */
     if (cat->lock_init) pthread_rwlock_wrlock(&cat->lock);
-    free(cat->entries);
-    cat->entries        = new_entries;
-    cat->entry_count    = list.count;
-    cat->entry_cap      = list.count;
-    cat->conflict_count = tmp_cat.conflict_count;
-    if (tmp_cat.conflict_count > 0U) {
-        memcpy(cat->conflicts, tmp_cat.conflicts, tmp_cat.conflict_count * sizeof(pvfs_conflict_t));
-    }
+    free(cat->gens[inactive].entries);
+    cat->gens[inactive].entries     = new_entries;
+    cat->gens[inactive].entry_count = list.count;
+    cat->gens[inactive].entry_cap   = list.count;
     if (cat->lock_init) pthread_rwlock_unlock(&cat->lock);
 
     pvfs_status_t st = pvfs_arena_publish(arena, b_items, list.count, arena_flags);
+
+    if (cat->lock_init) pthread_rwlock_wrlock(&cat->lock);
+    if (st == PVFS_OK) {
+        cat->active_gen_idx = inactive;
+        cat->entries        = cat->gens[inactive].entries;
+        cat->entry_count    = cat->gens[inactive].entry_count;
+        cat->entry_cap      = cat->gens[inactive].entry_cap;
+        cat->conflict_count = tmp_cat.conflict_count;
+        if (tmp_cat.conflict_count > 0U) {
+            memcpy(cat->conflicts, tmp_cat.conflicts, tmp_cat.conflict_count * sizeof(pvfs_conflict_t));
+        }
+    } else {
+        /* Publish failed: roll back inactive slot and preserve previous active catalog */
+        free(cat->gens[inactive].entries);
+        cat->gens[inactive].entries     = NULL;
+        cat->gens[inactive].entry_count = 0U;
+        cat->gens[inactive].entry_cap   = 0U;
+    }
+    if (cat->lock_init) pthread_rwlock_unlock(&cat->lock);
+
     free(b_items);
     free(list.items);
+    free(list.ht);
     return st;
 }

@@ -59,46 +59,71 @@ static size_t filter_real_buffer(
     size_t raw_bytes,
     pvfs_abi_t abi
 ) {
-    bool ci = (arena && (arena->flags & PVFS_FLAG_CASE_INSENSITIVE) != 0U);
+    bool ci = (pvfs_manifest_get_flags(arena) & PVFS_FLAG_CASE_INSENSITIVE) != 0U;
     size_t read_off = 0U;
     size_t write_off = 0U;
     char child_path[PVFS_MAX_PATH];
+    char safe_name[PVFS_MAX_NAME];
 
     while (read_off < raw_bytes) {
         const char *name = NULL;
         size_t namlen = 0U;
         uint16_t reclen = 0U;
+        size_t hdr_size = 0U;
+        size_t align_mask = 0U;
 
         if (abi == PVFS_ABI_PS4_COMPAT) {
-            if (read_off + offsetof(pvfs_dirent_ps4_t, d_name) > raw_bytes) break;
+            hdr_size = offsetof(pvfs_dirent_ps4_t, d_name);
+            align_mask = 3U;
+            if (read_off + hdr_size > raw_bytes) break;
             pvfs_dirent_ps4_t *d = (pvfs_dirent_ps4_t *)(buf + read_off);
             reclen = d->d_reclen;
             namlen = d->d_namlen;
             name   = d->d_name;
         } else {
-            if (read_off + offsetof(pvfs_dirent_ps5_t, d_name) > raw_bytes) break;
+            hdr_size = offsetof(pvfs_dirent_ps5_t, d_name);
+            align_mask = 7U;
+            if (read_off + hdr_size > raw_bytes) break;
             pvfs_dirent_ps5_t *d = (pvfs_dirent_ps5_t *)(buf + read_off);
             reclen = d->d_reclen;
             namlen = d->d_namlen;
             name   = d->d_name;
         }
 
-        if (reclen == 0U || read_off + reclen > raw_bytes) break;
+        /* Strict bounds & alignment validation (BUG-012) */
+        if (reclen < hdr_size + 1U ||
+            (reclen & align_mask) != 0U ||
+            read_off + (size_t)reclen > raw_bytes) {
+            break;
+        }
+        if (namlen >= (size_t)reclen - hdr_size || namlen >= PVFS_MAX_NAME) {
+            break;
+        }
+
+        /* Copy bounded name into NUL-terminated stack buffer (never trust raw d_name) */
+        memcpy(safe_name, name, namlen);
+        safe_name[namlen] = '\0';
+        size_t eff_len = strlen(safe_name);
 
         bool hide = false;
-        if (name && namlen > 0U && !(namlen == 1U && name[0] == '.') &&
-            !(namlen == 2U && name[0] == '.' && name[1] == '.')) {
+        if (eff_len > 0U && !(eff_len == 1U && safe_name[0] == '.') &&
+            !(eff_len == 2U && safe_name[0] == '.' && safe_name[1] == '.')) {
             size_t out_len = 0;
-            if (pvfs_path_normalize(stream->norm_path, name, child_path, sizeof(child_path),
+            bool in_manifest = false;
+            if (pvfs_path_normalize(stream->norm_path, safe_name, child_path, sizeof(child_path),
                                     &out_len, ci) == PVFS_OK) {
                 pvfs_entry_snapshot_t snap;
                 if (pvfs_manifest_lookup(arena, child_path, &snap) == PVFS_OK) {
+                    in_manifest = true;
                     if (snap.type == PVFS_ENTRY_WHITEOUT) {
                         hide = true;
                     }
                 }
             }
-            pvfs_dir_mark_seen(stream, name, namlen, ci);
+            /* Only manifest-matched real entries can collide with virtual children (0% FP on large dirs) */
+            if (in_manifest && !hide) {
+                pvfs_dir_mark_seen(stream, safe_name, eff_len, ci);
+            }
         }
 
         if (!hide) {
@@ -119,8 +144,35 @@ static int64_t emit_virtual_batch(
     size_t nbytes,
     pvfs_abi_t abi
 ) {
-    bool ci = (arena && (arena->flags & PVFS_FLAG_CASE_INSENSITIVE) != 0U);
+    bool ci = (pvfs_manifest_get_flags(arena) & PVFS_FLAG_CASE_INSENSITIVE) != 0U;
     size_t written = 0U;
+
+    /* Synthesize '.' and '..' for purely virtual directories (BUG-028) */
+    if (stream->state == PVFS_DIR_STATE_VIRTUAL_ONLY) {
+        while (stream->virt_dot_stage < 2U) {
+            pvfs_entry_snapshot_t dot_snap;
+            memset(&dot_snap, 0, sizeof(dot_snap));
+            dot_snap.type = PVFS_ENTRY_DIR;
+            uint64_t dot_ino;
+            if (stream->virt_dot_stage == 0U) {
+                dot_snap.name[0] = '.';
+                dot_snap.name[1] = '\0';
+                dot_ino = 0x70000000ULL;
+            } else {
+                dot_snap.name[0] = '.';
+                dot_snap.name[1] = '.';
+                dot_snap.name[2] = '\0';
+                dot_ino = 0x6FFFFFFFULL;
+            }
+            uint16_t rec = emit_virtual_entry(out_buf + written, nbytes - written,
+                                              &dot_snap, dot_ino, abi);
+            if (rec == 0U) {
+                return (written > 0U) ? (int64_t)written : PVFS_ERR_INVAL;
+            }
+            written += rec;
+            stream->virt_dot_stage++;
+        }
+    }
 
     for (;;) {
         pvfs_entry_snapshot_t batch[8];
@@ -135,7 +187,7 @@ static int64_t emit_virtual_batch(
             if (pvfs_dir_is_seen(stream, batch[i].name, nlen, ci)) {
                 continue;
             }
-            uint64_t ino = 0x70000000ULL + (uint64_t)batch[i].entry_id;
+            uint64_t ino = 0x70000001ULL + (uint64_t)batch[i].entry_id;
             uint16_t rec = emit_virtual_entry(out_buf + written, nbytes - written,
                                               &batch[i], ino, abi);
             if (rec == 0U) {

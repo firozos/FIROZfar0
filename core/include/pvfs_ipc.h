@@ -39,11 +39,11 @@ typedef struct {
 
 _Static_assert(sizeof(pvfs_ipc_resp_t) == 24, "pvfs_ipc_resp_t must be 24 bytes");
 
-/* 16-byte localhost UDP wakeup packet sent by entry.c as backup to kqueue /mnt/sandbox watch */
+/* 24-byte localhost UDP wakeup packet sent by entry.c as backup to kqueue /mnt/sandbox watch */
 typedef struct {
     uint32_t magic;        /* PVFS_WAKEUP_MAGIC */
     uint32_t pid;
-    char     title_id[8];  /* e.g. "PPSA0123" or null-padded */
+    char     title_id[16]; /* Full 9-char "PPSA01234"/"CUSA00419" + NUL */
 } pvfs_wakeup_pkt_t;
 
-_Static_assert(sizeof(pvfs_wakeup_pkt_t) == 16, "pvfs_wakeup_pkt_t must be 16 bytes");
+_Static_assert(sizeof(pvfs_wakeup_pkt_t) == 24, "pvfs_wakeup_pkt_t must be 24 bytes");

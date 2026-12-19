@@ -14,6 +14,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include "pvfs_daemon.h"
 
 #include "pvfs_ps4_abi.h"
 #include "pvfs_dirmerge.h"
@@ -116,6 +120,27 @@ static void test_ps4_compat_dirent_and_sfo(void) {
     printf("[PASS] test_ps4_compat_dirent_and_sfo\n");
 }
 
+static int p4_http(uint16_t port, const char *req, char *resp, size_t cap) {
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons(port);
+    if (connect(s, (struct sockaddr *)&a, sizeof(a)) != 0) { close(s); return -1; }
+    (void)send(s, req, strlen(req), 0);
+    size_t rx = 0;
+    while (rx + 1U < cap) {
+        ssize_t r = recv(s, resp + rx, cap - 1U - rx, 0);
+        if (r <= 0) break;
+        rx += (size_t)r;
+    }
+    resp[rx] = '\0';
+    close(s);
+    return (int)rx;
+}
+
 static void test_offline_delta_and_web_security(void) {
     char tmp_root[] = "/tmp/pvfs_p4_XXXXXX";
     assert(mkdtemp(tmp_root) != NULL);
@@ -154,7 +179,55 @@ static void test_offline_delta_and_web_security(void) {
     struct stat st_patch;
     assert(stat(patch_f, &st_patch) == 0 && st_patch.st_size < 40000);
 
-    printf("[PASS] test_offline_delta_and_web_security (256KB archive -> %lld B .pvfsdiff, byte-exact!)\n",
+    /* Real live web_api.c security, JSON escaping, toggle & delete tests (BUG-045) */
+    size_t asz = 128U * 1024U;
+    void *amem = aligned_alloc(64U, asz);
+    assert(amem != NULL && pvfs_arena_init(amem, asz, 0U) == PVFS_OK);
+    pvfs_manifest_catalog_t cat;
+    pvfs_catalog_init(&cat);
+    pvfs_layer_cfg_t layer;
+    memset(&layer, 0, sizeof(layer));
+    snprintf(layer.id, sizeof(layer.id), "layer\"quote<xss>");
+    snprintf(layer.root_dir, sizeof(layer.root_dir), "%s", tmp_root);
+    layer.priority = 10U;
+    layer.enabled = true;
+
+    pvfs_web_server_t srv;
+    memset(&srv, 0, sizeof(srv));
+    srv.listen_fd = -1;
+    snprintf(srv.title_id, sizeof(srv.title_id), "PPSA01234");
+    snprintf(srv.mods_root, sizeof(srv.mods_root), "%s", tmp_root);
+    srv.arena = (pvfs_arena_header_t *)amem;
+    srv.catalog = &cat;
+    srv.layers = &layer;
+    srv.layer_count = 1U;
+    assert(pvfs_web_start(&srv, 0U) == 0);
+
+    char resp[4096];
+    /* Path traversal must be rejected with 400 */
+    assert(p4_http(srv.bound_port, "POST /api/sync/upload HTTP/1.1\r\nX-PVFS-Path: app0/../evil\r\nContent-Length: 1\r\n\r\nX", resp, sizeof(resp)) > 0);
+    assert(strstr(resp, "400 Bad Request") != NULL);
+    /* JSON escaping in /api/status */
+    assert(p4_http(srv.bound_port, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n", resp, sizeof(resp)) > 0);
+    assert(strstr(resp, "200 OK") != NULL && strstr(resp, "layer\\\"quote") != NULL);
+    /* Upload valid file with '..' inside filename, then delete it */
+    assert(p4_http(srv.bound_port, "POST /api/sync/upload HTTP/1.1\r\nX-PVFS-Path: app0/foo..bar.pak\r\nContent-Length: 4\r\n\r\nDATA", resp, sizeof(resp)) > 0);
+    assert(strstr(resp, "200 OK") != NULL);
+    assert(p4_http(srv.bound_port, "POST /api/sync/delete HTTP/1.1\r\nX-PVFS-Path: app0/foo..bar.pak\r\n\r\n", resp, sizeof(resp)) > 0);
+    assert(strstr(resp, "200 OK") != NULL);
+    /* Layer toggle */
+    assert(p4_http(srv.bound_port, "POST /api/layer/toggle HTTP/1.1\r\nX-PVFS-Layer: layer\"quote<xss>\r\n\r\n", resp, sizeof(resp)) > 0);
+    assert(strstr(resp, "200 OK") != NULL && layer.enabled == false);
+
+    pvfs_web_stop(&srv);
+    pvfs_catalog_free(&cat);
+    free(amem);
+
+    char rm_cmd[512];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", tmp_root);
+    (void)system(rm_cmd);
+
+    printf("[PASS] test_offline_delta_and_web_security (256KB archive -> %lld B .pvfsdiff, web_api security verified!)\n",
            (long long)st_patch.st_size);
 }
 

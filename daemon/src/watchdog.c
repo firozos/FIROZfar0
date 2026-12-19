@@ -1,11 +1,13 @@
 /*
  * PhantomVFS Phase 3: Boot-Loop Watchdog + L1+R1 Emergency Bypass
  * - If user holds L1 + R1 at game launch -> PVFS_BOOT_BYPASS_EMERGENCY (single session)
- * - If previous launch never sent PVFS_IPC_HEARTBEAT (or crashed within 15s) twice in a row
- *   -> automatically activates Safe Mode (PVFS_BOOT_BYPASS_WATCHDOG) so user is never softlocked!
+ * - If previous launch never sent PVFS_IPC_HEARTBEAT AND occurred within crash_window_s (15s)
+ *   twice in a row -> automatically activates Safe Mode (PVFS_BOOT_BYPASS_WATCHDOG) (BUG-003)
  * - Atomic state persistence (.tmp -> fsync -> rename) per Title ID.
  */
+#if !defined(__PROSPERO__) && !defined(__PS5__) && !defined(__FreeBSD__)
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "pvfs_daemon.h"
 
 #include <errno.h>
@@ -89,14 +91,20 @@ pvfs_boot_decision_t pvfs_watchdog_on_boot(
         return PVFS_BOOT_BYPASS_WATCHDOG;
     }
 
-    /* Previous boot never completed heartbeat -> count as crash */
+    /* BUG-003: Enforce crash_window_s so separated sessions never false-trigger Safe Mode */
     if (st.boot_in_progress) {
-        st.consecutive_crashes++;
-        if (st.consecutive_crashes >= wd->max_crashes) {
-            st.safe_mode_active = 1U;
-            st.boot_in_progress = 0U;
-            (void)save_state_atomic(wd, title_id, &st);
-            return PVFS_BOOT_BYPASS_WATCHDOG;
+        bool within_window = (now_sec >= st.last_boot_sec) &&
+                             ((uint64_t)(now_sec - st.last_boot_sec) <= (uint64_t)wd->crash_window_s);
+        if (within_window) {
+            st.consecutive_crashes++;
+            if (st.consecutive_crashes >= wd->max_crashes) {
+                st.safe_mode_active = 1U;
+                st.boot_in_progress = 0U;
+                (void)save_state_atomic(wd, title_id, &st);
+                return PVFS_BOOT_BYPASS_WATCHDOG;
+            }
+        } else {
+            st.consecutive_crashes = 0U;
         }
     }
 

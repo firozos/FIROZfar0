@@ -82,6 +82,9 @@ static void test_got_walker_bounded(void) {
     assert(synthetic_got[1] == (void *)(uintptr_t)pvfs_hook_open);
     assert(synthetic_got[2] == (void *)(uintptr_t)pvfs_hook_stat);
     assert(synthetic_got[3] == (void *)(uintptr_t)0xCAFEBABE);
+    assert(pvfs_got_restore_all() == 2);
+    assert(synthetic_got[1] == (void *)(uintptr_t)mock_open);
+    assert(synthetic_got[2] == (void *)(uintptr_t)mock_stat);
     printf("[PASS] test_got_walker_bounded\n");
 }
 

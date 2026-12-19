@@ -9,6 +9,7 @@
 #define PVFS_MANIFEST_VERSION 3U
 #define PVFS_ARENA_SLOTS      2U
 #define PVFS_HASH_SEED        0x9E3779B97F4A7C15ULL
+#define PVFS_MAX_BUILD_ITEMS  (1U << 24)
 
 /* Slot / Arena flags */
 #define PVFS_FLAG_TRACE            (1U << 0)
@@ -122,6 +123,9 @@ int pvfs_manifest_list_children(
     pvfs_entry_snapshot_t *out_items,
     uint32_t max_out
 );
+
+/* Seqlock-consistent read of active slot's slot_flags (100% PROT_READ). */
+uint32_t pvfs_manifest_get_flags(const pvfs_arena_header_t *arena);
 
 /* --- Writer API (Daemon side, PROT_READ | PROT_WRITE) --- */
 pvfs_status_t pvfs_arena_init(void *arena_mem, size_t arena_size, uint32_t flags);
