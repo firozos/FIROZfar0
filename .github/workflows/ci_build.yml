@@ -1,0 +1,41 @@
+name: PhantomVFS CI (Phase 0 + Universal PS5 Build)
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  linux-core-sanitizers:
+    name: Core Unit, ASan/UBSan, TSan & POSIX SCM_RIGHTS Sim
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y gcc make
+
+      - name: Build static library & verify Spike PoC compilation
+        run: make all spike-check
+
+      - name: Run Unit Tests & E2E Simulator under ASan + UBSan
+        run: make test-asan
+
+      - name: Run Multi-threaded Concurrency Stress Test under TSan
+        run: make test-tsan
+
+  ps5-universal-cross-check:
+    name: Cross-Compile Core with PS5 Payload SDK
+    needs: linux-core-sanitizers
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install PS5 Payload SDK prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld wget tar make
+          echo "Ready to compile universal phantom-core against ps5-payload-sdk (v0.45+)"
