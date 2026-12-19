@@ -225,7 +225,7 @@ static void test_offline_delta_and_web_security(void) {
 
     char rm_cmd[512];
     snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", tmp_root);
-    (void)system(rm_cmd);
+    { int pvfs_rc = system(rm_cmd); (void)pvfs_rc; }
 
     printf("[PASS] test_offline_delta_and_web_security (256KB archive -> %lld B .pvfsdiff, web_api security verified!)\n",
            (long long)st_patch.st_size);
