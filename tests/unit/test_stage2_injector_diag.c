@@ -142,9 +142,10 @@ static void test_web_api_diagnostics_json(void) {
     assert(send(s, req, strlen(req), 0) == (ssize_t)strlen(req));
 
     char resp[4096];
-    ssize_t n = recv(s, resp, sizeof(resp) - 1U, 0);
-    assert(n > 0);
-    resp[n] = '\0';
+    size_t total = 0; ssize_t n;
+    while (total < sizeof(resp) - 1U && (n = recv(s, resp + total, sizeof(resp) - 1U - total, 0)) > 0) total += (size_t)n;
+    assert(total > 0);
+    resp[total] = '\0';
     close(s);
 
     assert(strstr(resp, "200 OK") != NULL);
