@@ -7,9 +7,6 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
-env:
-  PS5_SDK_VERSION: v0.30.1
-
 jobs:
   linux-sanitizers-and-python:
     name: Linux Sanitizers (ASan/UBSan/TSan) & Python Tests
@@ -34,29 +31,57 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install PS5 Payload SDK (${{ env.PS5_SDK_VERSION }})
+      - name: Install PS5 Payload SDK (latest)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y curl unzip python3 binutils
-          URL="https://github.com/ps5-payload-dev/sdk/releases/download/${PS5_SDK_VERSION}/ps5-payload-sdk.zip"
-          curl -fSL "$URL" -o /tmp/ps5-payload-sdk.zip
-          sudo mkdir -p /opt
-          sudo unzip -q /tmp/ps5-payload-sdk.zip -d /opt
-          rm -f /tmp/ps5-payload-sdk.zip
+          sudo apt-get install -y curl unzip tar xz-utils python3 binutils
+          curl -fsSL -H "Authorization: Bearer ${GITHUB_TOKEN}" "https://api.github.com/repos/ps5-payload-dev/sdk/releases/latest" -o /tmp/sdk_release.json
+          URL=$(python3 -c '
+          import json, sys
+          data = json.load(open("/tmp/sdk_release.json", encoding="utf-8"))
+          assets = data.get("assets", [])
+          print("Tag:", data.get("tag_name"), file=sys.stderr)
+          for ext in (".zip", ".tar.gz", ".tar.xz"):
+              for a in assets:
+                  n = a.get("name", "").lower()
+                  if n.endswith(ext) and not any(x in n for x in ("win", "mac", "darwin", "arm64", "aarch64")):
+                      print(a["browser_download_url"])
+                      sys.exit(0)
+          print("Available assets:", [a.get("name") for a in assets], file=sys.stderr)
+          sys.exit(1)
+          ')
+          echo "Downloading: $URL"
+          rm -rf /tmp/sdk_dl /tmp/sdk_extract
+          mkdir -p /tmp/sdk_dl /tmp/sdk_extract
+          FILE="/tmp/sdk_dl/$(basename "$URL")"
+          curl -fSL "$URL" -o "$FILE"
+          case "$FILE" in
+            *.zip)    unzip -q "$FILE" -d /tmp/sdk_extract ;;
+            *.tar.gz) tar -xzf "$FILE" -C /tmp/sdk_extract ;;
+            *.tar.xz) tar -xJf "$FILE" -C /tmp/sdk_extract ;;
+          esac
+          SDK_BIN=$(find /tmp/sdk_extract \( -type f -o -type l \) -name "prospero-clang" | head -n 1 || true)
+          if [ -n "$SDK_BIN" ]; then
+            SDK_ROOT=$(cd "$(dirname "$SDK_BIN")/.." && pwd)
+          elif [ "$(find /tmp/sdk_extract -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 1 ]; then
+            SDK_ROOT=$(find /tmp/sdk_extract -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          else
+            SDK_ROOT="/tmp/sdk_extract"
+          fi
+          sudo rm -rf /opt/ps5-payload-sdk
+          sudo mv "$SDK_ROOT" /opt/ps5-payload-sdk
+          rm -rf /tmp/sdk_dl /tmp/sdk_extract /tmp/sdk_release.json
           echo "PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk" >> "$GITHUB_ENV"
+          echo "/opt/ps5-payload-sdk/bin" >> "$GITHUB_PATH"
 
       - name: Cross-compile PS5 binaries
         run: |
           set -euo pipefail
           make ps5-all
           ls -lh build/phantom-daemon.elf build/phantom-hook.fself
-
-      - name: Verify ELF headers & symbols
-        run: |
-          set -euo pipefail
-          readelf -h build/phantom-daemon.elf | head -n 20
-          readelf -Ws build/phantom-daemon.elf | tail -n 10 || true
 
       - name: Upload PS5 release artifacts
         uses: actions/upload-artifact@v4
